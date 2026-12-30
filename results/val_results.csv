@@ -1,0 +1,4 @@
+Model,Precision,Recall,F1,mAP50,mAP50-95,Inference ms (T4),Training hours
+YOLOv8n,0.893,0.713,0.793,0.786,0.476,2.3,0.463
+YOLOv8s,0.905,0.790,0.844,0.838,0.548,6.5,0.583
+YOLO11s,0.923,0.760,0.834,0.831,0.550,6.2,0.609

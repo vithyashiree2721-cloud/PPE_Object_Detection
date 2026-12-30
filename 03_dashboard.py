@@ -7,7 +7,7 @@ from xml.sax.saxutils import escape
 import cv2
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
@@ -46,6 +46,15 @@ def count_classes(result):
     return counts
 
 
+def show_speed(result):
+    """Object count, model time for this image, and the speed that time corresponds to."""
+    ms = sum(result.speed.values())  # preprocessing + inference + postprocessing
+    a, b, c = st.columns(3)
+    a.metric("Objects detected", len(result.boxes))
+    b.metric("Detection time", f"{ms:.0f} ms")
+    c.metric("Equivalent speed", f"{1000 / ms:.1f} FPS")
+
+
 def show_summary(counts):
     violations = {k: v for k, v in counts.items() if k in VIOLATIONS}
     if violations:
@@ -74,7 +83,7 @@ def png_bytes(image):
     return buffer.getvalue()
 
 
-def pdf_report(filename, image, annotated, table, conf, iou):
+def pdf_report(filename, image, annotated, table, conf, iou, ms):
     styles = getSampleStyleSheet()
     violations = table[table["Class"].isin(VIOLATIONS)]["Class"].value_counts()
     finding = ", ".join(f"{k} x{v}" for k, v in violations.items()) or "none detected by the model"
@@ -83,6 +92,7 @@ def pdf_report(filename, image, annotated, table, conf, iou):
         Paragraph(f"Image: {escape(filename)}", styles["Normal"]),
         Paragraph(f"Confidence threshold {conf:.2f}, IoU threshold {iou:.2f}", styles["Normal"]),
         Paragraph(f"Objects detected: {len(table)}", styles["Normal"]),
+        Paragraph(f"Detection time: {ms:.0f} ms", styles["Normal"]),
         Paragraph(f"Possible violations: {escape(finding)}", styles["Normal"]),
     ]
     for title, picture in [("Original", image), ("Detections", annotated)]:
@@ -108,12 +118,17 @@ def pdf_report(filename, image, annotated, table, conf, iou):
 
 
 def process_image(uploaded, conf, iou):
-    image = ImageOps.exif_transpose(Image.open(uploaded)).convert("RGB")
+    try:
+        image = ImageOps.exif_transpose(Image.open(uploaded)).convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        st.error("This file could not be read as an image. It may be damaged. Try another JPG or PNG.")
+        return
     result = detect(image, conf, iou)
     annotated = Image.fromarray(cv2.cvtColor(result.plot(), cv2.COLOR_BGR2RGB))  # plot() returns BGR
     left, right = st.columns(2)
     left.image(image, caption="Original")
     right.image(annotated, caption="Detections")
+    show_speed(result)
     show_summary(count_classes(result))
 
     table = detections_table(result)
@@ -124,8 +139,8 @@ def process_image(uploaded, conf, iou):
     a, b, c = st.columns(3)
     a.download_button("Annotated image", png_bytes(annotated), "ppe_detection.png", "image/png")
     b.download_button("CSV table", table.to_csv(index=False), "ppe_detections.csv", "text/csv")
-    c.download_button("PDF report", pdf_report(uploaded.name, image, annotated, table, conf, iou),
-                      "ppe_report.pdf", "application/pdf")
+    c.download_button("PDF report", pdf_report(uploaded.name, image, annotated, table, conf, iou,
+                      sum(result.speed.values())), "ppe_report.pdf", "application/pdf")
 
 
 def process_video(uploaded, conf, iou):
@@ -135,6 +150,7 @@ def process_video(uploaded, conf, iou):
     cap = cv2.VideoCapture(path)
     frame_box, status = st.empty(), st.empty()
     frame_no = processed = flagged = 0
+    total_ms = 0.0
     try:
         while True:
             ok, frame = cap.read()
@@ -145,22 +161,27 @@ def process_video(uploaded, conf, iou):
                 continue
             result = detect(frame, conf, iou)
             processed += 1
+            ms = sum(result.speed.values())
+            total_ms += ms
             violations = {k: v for k, v in count_classes(result).items() if k in VIOLATIONS}
             flagged += bool(violations)
             frame_box.image(result.plot(), caption=f"Frame {frame_no}", channels="BGR")
-            status.write(f"Possible violations in this frame: {violations or 'none'}")
+            status.write(f"Objects: {len(result.boxes)} | Detection time: {ms:.0f} ms | "
+                         f"Possible violations in this frame: {violations or 'none'}")
     finally:
         cap.release()
         os.remove(path)
     if processed:
-        st.success(f"Finished: {processed} frames checked, {flagged} with a possible violation.")
+        average = total_ms / processed
+        st.success(f"Finished: {processed} frames checked, {flagged} with a possible violation. "
+                   f"Average detection time {average:.0f} ms per frame ({1000 / average:.1f} FPS).")
     else:
         st.error("This video could not be read. Try an MP4 (H.264) file.")
 
 
 st.title("Construction Site PPE Compliance Dashboard")
 st.write(
-    "Upload a construction site image or short video. The model (YOLOv8s) detects workers, "
+    "Upload a construction site image or short video, or take a photo with your camera. The model (YOLOv8s) detects workers, "
     "PPE (hardhat, mask, safety vest), missing PPE, cones, machinery and vehicles."
 )
 conf = st.sidebar.slider("Confidence threshold", 0.10, 0.90, 0.40, 0.05)
@@ -173,9 +194,17 @@ st.sidebar.caption(
 )
 model = load_model()
 
-uploaded = st.file_uploader("Upload image or video", type=IMAGE_TYPES + VIDEO_TYPES)
-if uploaded is not None:
-    if Path(uploaded.name).suffix.lower().lstrip(".") in IMAGE_TYPES:
-        process_image(uploaded, conf, iou)
-    elif st.button("Process video"):
-        process_video(uploaded, conf, iou)
+source = st.radio("Input", ["Upload image or video", "Camera photo"], horizontal=True)
+if source == "Camera photo":
+    photo = st.camera_input("Take a photo")
+    if photo is not None:
+        process_image(photo, conf, iou)
+else:
+    uploaded = st.file_uploader("Upload image or video", type=IMAGE_TYPES + VIDEO_TYPES)
+    if uploaded is not None:
+        if uploaded.size == 0:
+            st.error("This file is empty. Choose another file.")
+        elif Path(uploaded.name).suffix.lower().lstrip(".") in IMAGE_TYPES:
+            process_image(uploaded, conf, iou)
+        elif st.button("Process video"):
+            process_video(uploaded, conf, iou)
