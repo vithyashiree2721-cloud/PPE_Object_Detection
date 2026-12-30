@@ -1,0 +1,8 @@
+venv/
+.venv/
+__pycache__/
+css-data/
+runs/
+*.pt
+!best.pt
+.streamlit/secrets.toml
